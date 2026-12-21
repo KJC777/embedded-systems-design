@@ -31,8 +31,8 @@ int failover_trial_id = 0;       // 實驗編號計數器 (供 CSV 紀錄用)
 #define LED_ERROR        GPIO_NUM_3    // 紅燈: 網路劣化 / 全斷線(恆亮)
 
 // ESP32-P4 的 ADC1_CH0 對應 GPIO 16，ADC1_CH1 對應 GPIO 17
-#define ADC_MAIN_SENSE   ADC_CHANNEL_0 // 請接實體排針 GPIO 16
-#define ADC_BACKUP_SENSE ADC_CHANNEL_1 // 請接實體排針 GPIO 17
+#define ADC_MAIN_SENSE   ADC_CHANNEL_0 // 接實體排針 GPIO 16
+#define ADC_BACKUP_SENSE ADC_CHANNEL_1 // 接實體排針 GPIO 17
 #define LINE_OK_VOLTAGE  2500          // 3.3V 導通時讀值約 3300~4095，設 2500 為門檻
 
 // =========================================================
@@ -68,6 +68,17 @@ typedef enum {
 volatile int real_time_latency = PING_TIMEOUT;
 volatile SystemState current_state = STATE_SWITCHING; // 開機先進入評估期閃燈等待連線
 volatile bool is_using_backup = false;
+
+volatile int64_t t_alldown_linkup = 0; // 全斷狀態下，插回線觸發 PHY Link-Up 的時間
+
+static void eth_event_handler(void *arg, esp_event_base_t event_base,
+                              int32_t event_id, void *event_data) {
+    if (event_id == ETHERNET_EVENT_CONNECTED && current_state == STATE_ALL_DOWN && t_alldown_linkup == 0) {
+        t_alldown_linkup = esp_timer_get_time();
+    } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
+        t_alldown_linkup = 0;
+    }
+}
 
 typedef struct {
     int data[WINDOW_SIZE];
@@ -163,12 +174,10 @@ void led_indicator_task(void *pvParameters) {
 }
 
 // =========================================================
-// 5. ICMP Ping 服務回呼與啟動函式 (修正 ESP_PING_PROF_TIMEGAP)
+// 5. ICMP Ping 服務與啟動函式 (修正 ESP_PING_PROF_TIMEGAP)
 // =========================================================
 static void on_ping_success(esp_ping_handle_t hndl, void *args) {
     uint32_t elapsed_time = 0;
-    // 【關鍵修正】ESP_PING_PROF_TIMEGAP 才是單一封包 RTT 往返延遲！
-    // (原本寫成 ESP_PING_PROF_DURATION 會讀到從開機累積的總毫秒數 21673ms)
     esp_ping_get_profile(hndl, ESP_PING_PROF_TIMEGAP, &elapsed_time, sizeof(elapsed_time));
     real_time_latency = (int)elapsed_time;
 }
@@ -236,6 +245,7 @@ void init_waveshare_p4_ethernet(void) {
     esp_eth_ioctl(eth_handle, ETH_CMD_S_AUTONEGO, &autonego);
     eth_speed_t speed = ETH_SPEED_10M;
     esp_eth_ioctl(eth_handle, ETH_CMD_S_SPEED, &speed);
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_handler, NULL));
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
     ESP_LOGI(TAG, "Waveshare ESP32-P4-ETH 網卡啟動完成！本機 IP: %s", ESP32_STATIC_IP);
@@ -248,7 +258,7 @@ void switch_hardware_line(bool to_backup) {
     gpio_set_level(RELAY_PIN, to_backup ? 0 : 1);
 }
 
-// 輔助函式：同時印出人類可讀報表與 CSV 結構化數據行
+// 輔助函式：同時印出報表與 CSV 結構化數據行
 static void print_and_reset_metrics(int64_t *t0, int64_t *t1, int64_t *t2, const char *active_line) {
     if (*t0 == 0 || *t1 == 0) {
         *t0 = *t1 = *t2 = 0;
@@ -267,7 +277,7 @@ static void print_and_reset_metrics(int64_t *t0, int64_t *t1, int64_t *t2, const
     printf(" 2. 硬體切換與重連 (Switch & Link-Up) : %8.2f ms\n", switch_ms);
     printf(" 3. 總切換時間 (Total Failover Time)  : %8.2f ms\n", total_ms);
     printf("==========================================================\n");
-    // 專供電腦腳本自動擷取存成 Excel 的 CSV 標籤行
+    // 專供電腦自動擷取存成 Excel 的 CSV 標籤行
     printf("CSV_EVENT,%d,%s,%.2f,%.2f,%.2f\n\n",
            failover_trial_id, active_line, detect_ms, switch_ms, total_ms);
 
@@ -334,13 +344,17 @@ void app_main(void) {
         double now_sec = esp_timer_get_time() / 1000000.0;
         const char *active_name = is_using_backup ? "BACKUP_4578" : "MAIN_1236";
 
-        // 印出每秒狀態與 CSV_TICK 數據行 (全斷線時靜音防洗版)
+        // 印出每秒狀態與 CSV_TICK 數據行
         if (current_state != STATE_ALL_DOWN) {
             printf("[Ping:%4dms] [主線GPIO16:%4d(%s)] [備用GPIO17:%4d(%s)] | ",
                    current_latency,
                    adc_main, main_phy_ok ? "通" : "斷",
                    adc_backup, backup_phy_ok ? "通" : "斷");
             printf("CSV_TICK,%.2f,%s,%s,%d,%d,%d | ",
+                   now_sec, state_to_name(current_state), active_name,
+                   current_latency, adc_main, adc_backup);
+        } else {
+            printf("CSV_TICK,%.2f,%s,%s,%d,%d,%d\n",
                    now_sec, state_to_name(current_state), active_name,
                    current_latency, adc_main, adc_backup);
         }
@@ -359,6 +373,7 @@ void app_main(void) {
         bool is_sample_bad  = (current_latency == PING_TIMEOUT || current_latency > LATENCY_THRESHOLD);
         bool target_line_ok = is_using_backup ? main_phy_ok : backup_phy_ok;
 
+        SystemState state_before_switch = current_state;
         switch (current_state) {
             case STATE_NORMAL:
                 window_add(&ping_window, current_latency);
@@ -387,7 +402,9 @@ void app_main(void) {
             case STATE_DEGRADED:
                 if (!target_line_ok) {
                     printf("狀態: [預檢攔截] 目標備援線路亦為斷線狀態！取消切換，直接進入全斷線警報！\n");
-                    switch_hardware_line(false); // 繼電器歸位
+                    t0_fault_start = t1_detect_confirm = t2_recovery_done = 0;
+                    t_alldown_linkup = 0;
+                    switch_hardware_line(false);
                     current_state = STATE_ALL_DOWN;
                     break;
                 }
@@ -416,7 +433,7 @@ void app_main(void) {
                     break;
                 }
 
-                // 情況 2：還沒滿 8 秒寬限期 -> 持續快閃等待網卡 Auto-Negotiation
+                // 情況 2：還沒滿 20 秒寬限期 -> 持續快閃等待網卡 Auto-Negotiation
                 if (eval_wait_seconds < EVAL_MAX_SECONDS) {
                     printf("狀態: 評估期等待 Link-Up 與封包回應中... (%d/%d秒)\n",
                            eval_wait_seconds, EVAL_MAX_SECONDS);
@@ -425,6 +442,8 @@ void app_main(void) {
 
                 // 情況 3：滿 20 秒仍無回應 -> 進入全斷線警報 (僅紅燈恆亮)
                 printf("狀態: 評估滿 %d 秒仍無法 Ping 通！進入全斷線警報 (紅燈恆亮)\n", EVAL_MAX_SECONDS);
+                t0_fault_start = t1_detect_confirm = t2_recovery_done = 0;
+                t_alldown_linkup = 0;
                 switch_hardware_line(false);
                 current_state = STATE_ALL_DOWN;
                 break;
@@ -432,13 +451,23 @@ void app_main(void) {
             case STATE_ALL_DOWN:
                 // 救援條件 A：底層網卡自己交涉完成、收到正常 Ping 封包 -> 直接原地復活！
                 if (!is_sample_bad) {
-                    printf("\n>> [自動恢復] 收到正常封包回應 (%dms)！解除全斷線警報，回到 NORMAL\n", current_latency);
+                    if (t_alldown_linkup > 0) {
+                        double recover_ms = (esp_timer_get_time() - t_alldown_linkup) / 1000.0;
+                        failover_trial_id++;
+                        printf("\n>> [自動恢復] 收到正常封包回應 (%dms)！全斷恢復耗時: %.2f ms\n",
+                                current_latency, recover_ms);
+                        printf("CSV_EVENT,%d,ALLDOWN_RECOVER,0.00,%.2f,%.2f\n",
+                                failover_trial_id, recover_ms, recover_ms);
+                        t_alldown_linkup = 0;
+                    } else {
+                        printf("\n>> [自動恢復] 收到正常封包回應 (%dms)！解除全斷線警報，回到 NORMAL\n", current_latency);
+                    }
                     window_init(&ping_window);
                     current_state = STATE_NORMAL;
                     break;
                 }
 
-                // 救援條件 B：偵測到實體線路「拔開後重新插回 (Rising Edge)」才切繼電器，消滅無限迴圈！
+                // 救援條件 B：偵測到實體線路「拔開後重新插回 (Rising Edge)」才切繼電器
                 if (main_just_plugged) {
                     printf("\n>> [緊急救援] 偵測主線(1,2,3,6)物理重新插回！切回主線評估...\n");
                     t0_fault_start = esp_timer_get_time();
@@ -461,7 +490,7 @@ void app_main(void) {
                 }
                 break;
         }
-        last_printed_state = current_state;
+        last_printed_state = state_before_switch;
         vTaskDelay(1000 / portTICK_PERIOD_MS);
     }
 }
