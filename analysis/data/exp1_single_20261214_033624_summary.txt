@@ -1,0 +1,7 @@
+=== 實驗統計摘要 (exp1_single) ===
+全斷線警報觸發次數 (進入 ALL_DOWN): 0
+
+[目標線路: BACKUP_4578]
+  Detect_ms : 2000.00 ± 0.00 ms (n=10)
+  Switch_ms : 4005.18 ± 816.50 ms (n=10)
+  Total_ms  : 6005.18 ± 816.50 ms (n=10)

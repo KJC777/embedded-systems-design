@@ -1,0 +1,8 @@
+=== 實驗統計摘要 (exp1_alldown) ===
+全斷線警報觸發次數 (進入 ALL_DOWN): 3
+
+[目標線路: ALLDOWN_RECOVER]
+  Detect_ms : 0.00 ± 0.00 ms (n=3)
+  Switch_ms : 1017.89 ± 0.01 ms (n=3)
+  Total_ms  : 1017.89 ± 0.01 ms (n=3)
+
