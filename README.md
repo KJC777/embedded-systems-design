@@ -83,8 +83,6 @@ idf.py build
 idf.py -p COM3 flash monitor
 ```
 
-若從 GitHub 下載，請在 repo 根目錄執行，不需要 `cd firmware`。
-
 燒錄啟動後系統預設走主線。連通後藍燈常亮、綠燈慢閃，終端機每秒印出 Ping RTT、ADC 狀態與 CSV 紀錄。
 
 ## 狀態與燈號
